@@ -114,8 +114,10 @@ const handleVerificationResult = (
       spinner.fail("⚠️  Error: Contract initCode not found.");
       break;
     case 3:
-      spinner.fail("⚠️  Error: Compiler version format incorrect.");
-      spinner.fail("💡 Use long format (e.g., v0.7.6+commit.7338295f)");
+      spinner.fail("⚠️  Error: Filfox failed to load the compiler.");
+      spinner.fail(
+        "💡 If the version is already in long format (e.g., v0.7.6+commit.7338295f), retry later."
+      );
       break;
     case 4:
       spinner.fail("⚠️  Error: Verification failed - bytecode mismatch.");
