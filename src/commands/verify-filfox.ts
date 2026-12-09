@@ -77,6 +77,11 @@ export const verifyFilfoxCommand = new Command()
       console.log(chalk.cyanBright("Verification Result:\n\n"));
 
       handleVerificationResult(result, options.chain, address, spinner);
+
+      // 0: verified now, 6: already verified
+      if (result.errorCode !== 0 && result.errorCode !== 6) {
+        process.exitCode = 1;
+      }
     } catch (error: any) {
       spinner.fail(chalk.red("Verification failed with error:\n"));
       console.error(error);
