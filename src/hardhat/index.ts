@@ -98,13 +98,9 @@ export class FilfoxVerifier {
         break;
 
       case 3:
-        console.log("⚠️ Error: Load remote compiler failed.");
-        console.log("The compiler version string must be in the long format.");
+        console.log("⚠️ Error: Filfox failed to load the compiler.");
         console.log(
-          "For example, use v0.7.6+commit.7338295f instead of v0.7.6."
-        );
-        console.log(
-          "Please try again later with the correct compiler version."
+          "If the version is already in long format (e.g., v0.7.6+commit.7338295f), retry later."
         );
         break;
 

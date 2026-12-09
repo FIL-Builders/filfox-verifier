@@ -138,7 +138,7 @@ The tool handles all Filfox API response codes:
 - **0**: ✅ Verification successful
 - **1**: ⚠️ No source file provided
 - **2**: ⚠️ Contract initCode not found
-- **3**: ⚠️ Compiler version format incorrect
+- **3**: ⚠️ Filfox failed to load the compiler (often temporary, retry)
 - **4**: ⚠️ Verification failed - bytecode mismatch
 - **5**: ⚠️ Unsupported language (Solidity only)
 - **6**: ℹ️ Contract already verified
