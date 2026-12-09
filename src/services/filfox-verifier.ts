@@ -8,12 +8,12 @@ interface SourceFile {
 }
 
 /**
- * Configuration for import resolution
+ * A solc import remapping in the format `context:prefix=target`
  */
-interface ImportResolver {
-  sourceFiles: Record<string, SourceFile>;
-  remappedSourceFiles: Record<string, SourceFile>;
-  remappings: Array<{ original: string; resolved: string }>;
+interface Remapping {
+  context: string;
+  prefix: string;
+  target: string;
 }
 
 /**
@@ -35,11 +35,12 @@ export interface VerificationRequest {
 }
 
 /**
- * Simplified Filfox verifier with efficient import resolution
+ * Filfox verifier for Foundry projects
  *
- * This implementation recursively discovers only the necessary imports,
- * reducing payload size and preventing verification failures due to
- * redundant files.
+ * Filfox compiles the submitted sources without import remappings. This
+ * implementation walks the imports from the compilation target and sends
+ * every source file under the name that solc asks for when it compiles
+ * without remappings.
  */
 export class FilfoxVerifier {
   private static readonly FILFOX_NETWORKS = {
@@ -64,25 +65,16 @@ export class FilfoxVerifier {
    */
   async verify(request: VerificationRequest): Promise<any> {
     try {
-      // Parse remappings from metadata
       const remappings = this.parseRemappings(
         request.metadata.settings.remappings
       );
-
-      // Create remapped source files
-      const remappedSourceFiles = this.createRemappedSourceFiles(
+      const entryFile = this.getCompilationTarget(request.metadata);
+      const necessaryFiles = this.resolveNecessaryImports(
+        entryFile,
         request.sourceFiles,
         remappings
       );
 
-      // Resolve only necessary imports recursively
-      const necessaryFiles = await this.resolveNecessaryImports({
-        sourceFiles: request.sourceFiles,
-        remappedSourceFiles,
-        remappings,
-      });
-
-      // Create request body with optimized source files
       const requestBody = {
         address: request.address,
         language: request.language,
@@ -119,118 +111,159 @@ export class FilfoxVerifier {
   }
 
   /**
-   * Parses remapping strings into structured format
+   * Parses remapping strings in the format `context:prefix=target`
    */
-  private parseRemappings(remappingsArray: string[]) {
+  private parseRemappings(remappingsArray: string[] = []): Remapping[] {
     return remappingsArray.map((mapping: string) => {
-      const [original, resolved] = mapping.split("=");
-      return { original: original.trim(), resolved: resolved.trim() };
+      const equalsIndex = mapping.indexOf("=");
+      if (equalsIndex === -1) {
+        throw new Error(`Invalid remapping "${mapping}": missing "="`);
+      }
+      const contextAndPrefix = mapping.slice(0, equalsIndex);
+      const colonIndex = contextAndPrefix.indexOf(":");
+      return {
+        context: colonIndex === -1 ? "" : contextAndPrefix.slice(0, colonIndex),
+        prefix: contextAndPrefix.slice(colonIndex + 1).trim(),
+        target: mapping.slice(equalsIndex + 1).trim(),
+      };
     });
   }
 
   /**
-   * Creates remapped source files based on remapping rules
+   * Returns the source unit name of the contract being verified
    */
-  private createRemappedSourceFiles(
-    sourceFiles: Record<string, SourceFile>,
-    remappings: Array<{ original: string; resolved: string }>
-  ): Record<string, SourceFile> {
-    const remappedFiles: Record<string, SourceFile> = {};
-
-    for (const [filePath, fileContent] of Object.entries(sourceFiles)) {
-      // Find matching remapping for this file path
-      const remapping = remappings.find((mapping) =>
-        filePath.startsWith(mapping.resolved)
+  private getCompilationTarget(metadata: any): string {
+    const targets = Object.keys(metadata.settings.compilationTarget ?? {});
+    if (targets.length !== 1) {
+      throw new Error(
+        `Expected exactly one compilation target in contract metadata, found ${targets.length}`
       );
-
-      if (remapping) {
-        const remappedPath = filePath.replace(
-          remapping.resolved,
-          remapping.original
-        );
-        remappedFiles[remappedPath] = fileContent;
-      }
     }
-
-    return remappedFiles;
+    return targets[0];
   }
 
   /**
-   * Recursively resolves only the necessary imports for compilation
-   * This is the core optimization that reduces redundant files
+   * Collects the sources reachable from the entry file, keyed by the names
+   * solc resolves when it compiles them without remappings.
+   *
+   * Each file has two names. The real name is the source unit name solc used
+   * when Foundry compiled the contract with remappings; it is the key in
+   * `sourceFiles`. The sent name is the name Filfox's solc asks for: the
+   * literal import path for a direct import like `@pdp/Foo.sol`, or the path
+   * resolved against the importer's sent name for a relative import.
    */
-  private async resolveNecessaryImports(
-    resolver: ImportResolver
-  ): Promise<Record<string, SourceFile>> {
-    const necessaryFiles: Record<string, SourceFile> = {};
-    const processed = new Set<string>();
-    const allAvailableFiles = {
-      ...resolver.sourceFiles,
-      ...resolver.remappedSourceFiles,
-    };
-
-    // Start with entry source files, prioritizing remapped versions
-    const queue: string[] = [];
-
-    // Add remapped versions first (they take precedence)
-    for (const remappedPath of Object.keys(resolver.remappedSourceFiles)) {
-      queue.push(remappedPath);
-    }
-
-    // Add non-remapped files that don't have remapped equivalents
-    for (const originalPath of Object.keys(resolver.sourceFiles)) {
-      const hasRemappedVersion = Object.keys(resolver.remappedSourceFiles).some(
-        (remappedPath) => {
-          // Check if this original file has a corresponding remapped version
-          return resolver.remappings.some(
-            (mapping) =>
-              originalPath.startsWith(mapping.resolved) &&
-              remappedPath ===
-                originalPath.replace(mapping.resolved, mapping.original)
-          );
-        }
+  private resolveNecessaryImports(
+    entryFile: string,
+    sourceFiles: Record<string, SourceFile>,
+    remappings: Remapping[]
+  ): Record<string, SourceFile> {
+    if (!sourceFiles[entryFile]) {
+      throw new Error(
+        `Source of the compilation target not found: ${entryFile}`
       );
-
-      if (!hasRemappedVersion) {
-        queue.push(originalPath);
-      }
     }
+
+    const necessaryFiles: Record<string, SourceFile> = {};
+    const realNameBySentName = new Map<string, string>();
+    const queue = [{ sentName: entryFile, realName: entryFile }];
 
     while (queue.length > 0) {
-      const currentFile = queue.shift()!;
+      const { sentName, realName } = queue.shift()!;
 
-      if (processed.has(currentFile)) {
+      const knownRealName = realNameBySentName.get(sentName);
+      if (knownRealName !== undefined) {
+        if (knownRealName !== realName) {
+          throw new Error(
+            `Cannot verify without remappings: "${sentName}" refers to both ` +
+              `"${knownRealName}" and "${realName}"`
+          );
+        }
         continue;
       }
 
-      processed.add(currentFile);
-
-      // Add current file to necessary files if available
-      if (allAvailableFiles[currentFile]) {
-        necessaryFiles[currentFile] = allAvailableFiles[currentFile];
-
-        // Extract imports from this file
-        const imports = this.extractImports(
-          allAvailableFiles[currentFile].content
+      const sourceFile = sourceFiles[realName];
+      if (!sourceFile) {
+        console.warn(
+          `⚠️  Could not find source file ${realName} imported as ${sentName}`
         );
+        continue;
+      }
 
-        // Resolve each import and add to queue
-        for (const importPath of imports) {
-          const resolvedImport = this.resolveImportPath(
-            importPath,
-            currentFile,
-            resolver.remappings,
-            allAvailableFiles
-          );
+      realNameBySentName.set(sentName, realName);
+      necessaryFiles[sentName] = sourceFile;
 
-          if (resolvedImport && !processed.has(resolvedImport.path)) {
-            queue.push(resolvedImport.path);
-          }
-        }
+      for (const importPath of this.extractImports(sourceFile.content)) {
+        queue.push(
+          this.resolveImport(importPath, sentName, realName, remappings)
+        );
       }
     }
 
     return necessaryFiles;
+  }
+
+  /**
+   * Resolves an import to the name Filfox needs and the real source unit name
+   */
+  private resolveImport(
+    importPath: string,
+    importerSentName: string,
+    importerRealName: string,
+    remappings: Remapping[]
+  ): { sentName: string; realName: string } {
+    if (!this.isRelativeImport(importPath)) {
+      return {
+        sentName: importPath,
+        realName: this.applyRemappings(
+          importPath,
+          importerRealName,
+          remappings
+        ),
+      };
+    }
+
+    const realName = path.posix.join(
+      path.posix.dirname(importerRealName),
+      importPath
+    );
+    return {
+      sentName: path.posix.join(
+        path.posix.dirname(importerSentName),
+        importPath
+      ),
+      realName: this.applyRemappings(realName, importerRealName, remappings),
+    };
+  }
+
+  private isRelativeImport(importPath: string): boolean {
+    return importPath.startsWith("./") || importPath.startsWith("../");
+  }
+
+  /**
+   * Applies the remapping with the longest matching context, then the
+   * longest matching prefix, as solc does
+   */
+  private applyRemappings(
+    importPath: string,
+    importerRealName: string,
+    remappings: Remapping[]
+  ): string {
+    const [bestMatch] = remappings
+      .filter(
+        (remapping) =>
+          importerRealName.startsWith(remapping.context) &&
+          importPath.startsWith(remapping.prefix)
+      )
+      .sort(
+        (a, b) =>
+          b.context.length - a.context.length ||
+          b.prefix.length - a.prefix.length
+      );
+
+    if (!bestMatch) {
+      return importPath;
+    }
+    return bestMatch.target + importPath.slice(bestMatch.prefix.length);
   }
 
   /**
@@ -256,108 +289,6 @@ export class FilfoxVerifier {
     }
 
     return imports;
-  }
-
-  /**
-   * Resolves an import path to the actual file path using compiler logic
-   */
-  private resolveImportPath(
-    importPath: string,
-    currentFile: string,
-    remappings: Array<{ original: string; resolved: string }>,
-    availableFiles: Record<string, SourceFile>
-  ): { path: string; content: SourceFile } | null {
-    // Strategy 1: Check if import path exists directly
-    if (availableFiles[importPath]) {
-      return { path: importPath, content: availableFiles[importPath] };
-    }
-
-    // Strategy 2: Handle relative imports (./  ../)
-    if (importPath.startsWith("./") || importPath.startsWith("../")) {
-      const resolvedPath = this.resolveRelativeImport(importPath, currentFile);
-      if (availableFiles[resolvedPath]) {
-        return { path: resolvedPath, content: availableFiles[resolvedPath] };
-      }
-    }
-
-    // Strategy 3: Handle remapped imports
-    const remappedPath = this.resolveRemappedImport(importPath, remappings);
-    if (remappedPath && availableFiles[remappedPath]) {
-      return { path: remappedPath, content: availableFiles[remappedPath] };
-    }
-
-    // Strategy 4: Search in available files by filename
-    const fileName = path.basename(importPath);
-    for (const [filePath, fileContent] of Object.entries(availableFiles)) {
-      if (path.basename(filePath) === fileName) {
-        // Additional check: ensure path context makes sense
-        if (this.pathContextMatches(importPath, filePath)) {
-          return { path: filePath, content: fileContent };
-        }
-      }
-    }
-
-    console.warn(
-      `⚠️  Could not resolve import: ${importPath} from ${currentFile}`
-    );
-    return null;
-  }
-
-  /**
-   * Resolves relative imports based on current file context
-   */
-  private resolveRelativeImport(
-    importPath: string,
-    currentFile: string
-  ): string {
-    const currentDir = path.dirname(currentFile);
-    return path.normalize(path.join(currentDir, importPath));
-  }
-
-  /**
-   * Resolves imports using remapping rules
-   */
-  private resolveRemappedImport(
-    importPath: string,
-    remappings: Array<{ original: string; resolved: string }>
-  ): string | null {
-    // Find best matching remapping (longest match first)
-    const sortedRemappings = remappings
-      .filter((mapping) => importPath.startsWith(mapping.original))
-      .sort((a, b) => b.original.length - a.original.length);
-
-    if (sortedRemappings.length > 0) {
-      const mapping = sortedRemappings[0];
-      return importPath.replace(mapping.original, mapping.resolved);
-    }
-
-    return null;
-  }
-
-  /**
-   * Checks if import path context matches the available file path
-   */
-  private pathContextMatches(
-    importPath: string,
-    availablePath: string
-  ): boolean {
-    const importSegments = importPath
-      .split("/")
-      .filter((s) => s && s !== "." && s !== "..");
-    const availableSegments = availablePath
-      .split("/")
-      .filter((s) => s && s !== "." && s !== "..");
-
-    // Count matching segments
-    let matches = 0;
-    for (const segment of importSegments) {
-      if (availableSegments.includes(segment)) {
-        matches++;
-      }
-    }
-
-    // If most segments match, consider it a valid match
-    return matches >= Math.max(1, importSegments.length - 1);
   }
 
   /**
