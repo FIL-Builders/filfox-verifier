@@ -163,9 +163,50 @@ export class FilfoxVerifier {
       );
     }
 
+    let realNameBySentName = this.walkImports(
+      entryFile,
+      entryFile,
+      sourceFiles,
+      remappings
+    );
+
+    // When another file imports the entry file (for example through a
+    // remapping), send the entry file under that name. Otherwise solc sees
+    // two copies of the contract being verified.
+    const importedEntryName = this.findSentNames(
+      realNameBySentName,
+      entryFile
+    ).find((sentName) => sentName !== entryFile);
+    if (importedEntryName) {
+      realNameBySentName = this.walkImports(
+        importedEntryName,
+        entryFile,
+        sourceFiles,
+        remappings
+      );
+    }
+
+    this.warnAboutNameMismatches(realNameBySentName, sourceFiles);
+
     const necessaryFiles: Record<string, SourceFile> = {};
+    for (const [sentName, realName] of realNameBySentName) {
+      necessaryFiles[sentName] = sourceFiles[realName];
+    }
+    return necessaryFiles;
+  }
+
+  /**
+   * Follows the imports from the entry file and maps every sent name to its
+   * real name
+   */
+  private walkImports(
+    entrySentName: string,
+    entryRealName: string,
+    sourceFiles: Record<string, SourceFile>,
+    remappings: Remapping[]
+  ): Map<string, string> {
     const realNameBySentName = new Map<string, string>();
-    const queue = [{ sentName: entryFile, realName: entryFile }];
+    const queue = [{ sentName: entrySentName, realName: entryRealName }];
 
     while (queue.length > 0) {
       const { sentName, realName } = queue.shift()!;
@@ -190,7 +231,6 @@ export class FilfoxVerifier {
       }
 
       realNameBySentName.set(sentName, realName);
-      necessaryFiles[sentName] = sourceFile;
 
       for (const importPath of this.extractImports(sourceFile.content)) {
         queue.push(
@@ -199,7 +239,45 @@ export class FilfoxVerifier {
       }
     }
 
-    return necessaryFiles;
+    return realNameBySentName;
+  }
+
+  private findSentNames(
+    realNameBySentName: Map<string, string>,
+    realName: string
+  ): string[] {
+    return [...realNameBySentName]
+      .filter(([, candidate]) => candidate === realName)
+      .map(([sentName]) => sentName);
+  }
+
+  /**
+   * Warns about source files that will not compile the same way on Filfox:
+   * files sent under more than one name, and compiled files never reached
+   */
+  private warnAboutNameMismatches(
+    realNameBySentName: Map<string, string>,
+    sourceFiles: Record<string, SourceFile>
+  ): void {
+    const reachedRealNames = new Set(realNameBySentName.values());
+
+    for (const realName of reachedRealNames) {
+      const sentNames = this.findSentNames(realNameBySentName, realName);
+      if (sentNames.length > 1) {
+        console.warn(
+          `⚠️  ${realName} is imported under several names (${sentNames.join(", ")}); ` +
+            "Filfox compiles each name as a separate source file"
+        );
+      }
+    }
+
+    for (const realName of Object.keys(sourceFiles)) {
+      if (!reachedRealNames.has(realName)) {
+        console.warn(
+          `⚠️  ${realName} was compiled but no import of it was found; it is not sent to Filfox`
+        );
+      }
+    }
   }
 
   /**
@@ -270,6 +348,7 @@ export class FilfoxVerifier {
    * Extracts import statements from Solidity source code
    */
   private extractImports(content: string): string[] {
+    const code = this.stripComments(content);
     const imports: string[] = [];
     const importRegexes = [
       /import\s+["']([^"']+)["']/g, // import "path"
@@ -280,7 +359,7 @@ export class FilfoxVerifier {
 
     for (const regex of importRegexes) {
       let match: RegExpExecArray | null;
-      while ((match = regex.exec(content)) !== null) {
+      while ((match = regex.exec(code)) !== null) {
         const importPath = match[1];
         if (importPath && !imports.includes(importPath)) {
           imports.push(importPath);
@@ -289,6 +368,16 @@ export class FilfoxVerifier {
     }
 
     return imports;
+  }
+
+  /**
+   * Replaces comments with spaces, leaving string literals intact
+   */
+  private stripComments(content: string): string {
+    return content.replace(
+      /("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
+      (match, stringLiteral) => stringLiteral ?? " "
+    );
   }
 
   /**
